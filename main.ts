@@ -27,6 +27,16 @@ const PACER_START_SLOT = 4000; // slots after the first batch
 const PACER_INTERVAL_SLOTS = 2000; // one committed trip per this many slots
 const PACER_TARGET_CAP = 24;
 
+// ---- harness / bookkeeping constants (values unchanged from first draft)
+const MAX_OPEN_POSITIONS = 5;
+const MAX_ORDERS_PER_BATCH = 16;
+const BUY_SLIPPAGE_BPS = 1500;
+const SELL_SLIPPAGE_BPS = 2500;
+const MIN_TRIP_SOL = 0.01; // guardrail counts round trips at/above this
+const HISTORY_WINDOW_SLOTS = 240;
+const FLOW_WINDOW_TRADES = 12;
+const PEAK_MAX_AGE_SLOTS = 40;
+
 type Tier = 'core' | 'scout' | 'pacer';
 
 interface TradeMark {
@@ -133,7 +143,7 @@ function recentPeak(c: Coin, slot: number): { peak: number; age: number } {
   let peak = 0;
   let peakSlot = -1;
   for (const h of c.history) {
-    if (slot - h.slot > 240) continue;
+    if (slot - h.slot > HISTORY_WINDOW_SLOTS) continue;
     if (h.price > peak) {
       peak = h.price;
       peakSlot = h.slot;
@@ -152,6 +162,36 @@ function pendingBuyLamports(): number {
   let sum = 0;
   for (const p of pending.values()) if (p.side === 'buy') sum += p.lamports;
   return sum;
+}
+
+// True while a sell for this mint is still in flight.
+function hasPendingSell(mint: string): boolean {
+  for (const p of pending.values()) {
+    if (p.mint === mint && p.side === 'sell') return true;
+  }
+  return false;
+}
+
+// True while a buy for this mint is still in flight.
+function hasPendingBuy(mint: string): boolean {
+  for (const p of pending.values()) {
+    if (p.mint === mint && p.side === 'buy') return true;
+  }
+  return false;
+}
+
+// A placed buy counts toward the guardrail pace only at/above the
+// round-trip floor; smaller dust buys never committed a trip.
+function isCountedTrip(lamports: number): boolean {
+  return lamports >= MIN_TRIP_SOL * LAMPORTS;
+}
+
+// Committed trips the pacer wants banked by a given elapsed slot count:
+// nothing during the warm-up, then one per interval up to the cap.
+function pacerTarget(elapsedSlots: number): number {
+  if (elapsedSlots < PACER_START_SLOT) return 0;
+  const paced = Math.floor(elapsedSlots / PACER_INTERVAL_SLOTS);
+  return Math.min(PACER_TARGET_CAP, paced);
 }
 
 function markedEquitySol(): number {
@@ -178,12 +218,12 @@ function placeBuy(orders: Order[], c: Coin, tier: Tier, stakeSol: number, slot: 
     client_id: id,
     mint: c.mint,
     quote_lamports: String(lamports),
-    max_slippage_bps: 1500,
+    max_slippage_bps: BUY_SLIPPAGE_BPS,
   });
   pending.set(id, { mint: c.mint, side: 'buy', tier, lamports });
   everBought.add(c.mint);
   meta.set(c.mint, { tier, decidedSlot: slot, tookProfit: false, exitSent: false });
-  if (lamports >= 0.01 * LAMPORTS) committedTrips += 1;
+  if (isCountedTrip(lamports)) committedTrips += 1;
 }
 
 function placeSell(orders: Order[], mint: string, tokens: bigint, tier: Tier): void {
@@ -193,48 +233,65 @@ function placeSell(orders: Order[], mint: string, tokens: bigint, tier: Tier): v
     client_id: id,
     mint,
     token_amount: tokens.toString(),
-    max_slippage_bps: 2500,
+    max_slippage_bps: SELL_SLIPPAGE_BPS,
   });
   pending.set(id, { mint, side: 'sell', tier, lamports: 0 });
 }
 
 // ---- entry filters -------------------------------------------------------
 
+// Shared guard for every tier: a known, still-trading coin whose creator
+// has not sold. Pure predicate; tier filters add their own thresholds.
+function tradableCoin(c: Coin): boolean {
+  if (c.createdSlot === null) return false;
+  if (c.createPrice <= 0 || c.price <= 0) return false;
+  if (c.creatorSold || c.complete) return false;
+  return true;
+}
+
+// Fraction the price has fallen from a peak (0 at the peak itself).
+function pullbackFromPeak(c: Coin, peak: number): number {
+  return 1 - c.price / peak;
+}
+
+// Buy flow in control over the recent-trade window, tier thresholds aside.
+function flowInControl(c: Coin, minBuys: number, minNetSol: number): boolean {
+  const f = flowStats(c);
+  return f.buys >= minBuys && f.net >= minNetSol && f.maxSell < 2;
+}
+
 function coreSignal(c: Coin, slot: number): boolean {
-  if (c.createdSlot === null || c.createPrice <= 0 || c.price <= 0) return false;
+  if (!tradableCoin(c) || c.createdSlot === null) return false;
   const age = slot - c.createdSlot;
   if (age < 40 || age > 1800) return false;
   if (c.realSol < 18 || c.realSol > 120) return false;
-  if (c.creatorSold || c.complete) return false;
   const { peak, age: peakAge } = recentPeak(c, slot);
-  if (peak < 2.5 * c.createPrice || peakAge > 40) return false;
+  if (peak < 2.5 * c.createPrice || peakAge > PEAK_MAX_AGE_SLOTS) return false;
   if (c.price < 1.8 * c.createPrice) return false;
-  const pullback = 1 - c.price / peak;
+  const pullback = pullbackFromPeak(c, peak);
   if (pullback < 0.12 || pullback > 0.35) return false;
-  if (c.flow.length < 12) return false;
-  const f = flowStats(c);
-  return f.buys >= 7 && f.net >= 0.3 && f.maxSell < 2;
+  if (c.flow.length < FLOW_WINDOW_TRADES) return false;
+  return flowInControl(c, 7, 0.3);
 }
 
 function scoutSignal(c: Coin, slot: number): boolean {
-  if (c.createdSlot === null || c.createPrice <= 0 || c.price <= 0) return false;
+  if (!tradableCoin(c) || c.createdSlot === null) return false;
   const age = slot - c.createdSlot;
   if (age < 30 || age > 1800) return false;
-  if (c.realSol < 12 || c.creatorSold || c.complete) return false;
+  if (c.realSol < 12) return false;
   const { peak, age: peakAge } = recentPeak(c, slot);
-  if (peak < 1.8 * c.createPrice || peakAge > 40) return false;
+  if (peak < 1.8 * c.createPrice || peakAge > PEAK_MAX_AGE_SLOTS) return false;
   if (c.price < 1.4 * c.createPrice) return false;
-  const dip = 1 - c.price / peak;
+  const dip = pullbackFromPeak(c, peak);
   if (dip < 0.12 || dip > 0.4) return false;
-  if (c.flow.length < 12) return false;
-  const f = flowStats(c);
-  return f.buys >= 7 && f.net >= 0.2 && f.maxSell < 2;
+  if (c.flow.length < FLOW_WINDOW_TRADES) return false;
+  return flowInControl(c, 7, 0.2);
 }
 
 function pacerSignal(c: Coin, slot: number): boolean {
-  if (c.createdSlot === null || c.createPrice <= 0 || c.price <= 0) return false;
+  if (!tradableCoin(c) || c.createdSlot === null) return false;
   if (slot - c.createdSlot < 100) return false;
-  if (c.realSol < 4 || c.creatorSold || c.complete) return false;
+  if (c.realSol < 4) return false;
   if (c.price < 1.5 * c.createPrice) return false;
   if (c.flow.length < 8) return false;
   const f = flowStats(c);
@@ -249,9 +306,7 @@ function exitOrders(orders: Order[], slot: number): void {
     const c = coins.get(mint);
     if (!m || !c || m.exitSent || pos.tokens <= 0n) continue;
     // A sell already in flight for this mint: wait for its fill.
-    let sellPending = false;
-    for (const p of pending.values()) if (p.mint === mint && p.side === 'sell') sellPending = true;
-    if (sellPending) continue;
+    if (hasPendingSell(mint)) continue;
 
     const valueSol = (Number(pos.tokens) * c.price) / LAMPORTS;
     const costSol = Number(pos.costLamports) / LAMPORTS;
@@ -295,7 +350,7 @@ function applyFills(fills: any[]): void {
     if (f.status !== 'filled' && p.side === 'buy') {
       // Dead buy: it never becomes a round trip, so the pacer pace and the
       // one-buy-per-coin rule both forget it.
-      if (p.lamports >= 0.01 * LAMPORTS) committedTrips -= 1;
+      if (isCountedTrip(p.lamports)) committedTrips -= 1;
       everBought.delete(p.mint);
       if (!held.has(p.mint)) meta.delete(p.mint);
     }
@@ -331,10 +386,12 @@ function applyEvents(events: any[], candidates: string[]): void {
       if (!e.is_buy && c.creator !== null && e.user === c.creator) c.creatorSold = true;
       if (c.price > 0) {
         c.history.push({ slot: e.slot, price: c.price });
-        while (c.history.length > 0 && e.slot - c.history[0].slot > 240) c.history.shift();
+        while (c.history.length > 0 && e.slot - c.history[0].slot > HISTORY_WINDOW_SLOTS) {
+          c.history.shift();
+        }
       }
       c.flow.push({ buy: Boolean(e.is_buy), sol: Number(e.sol_amount) / LAMPORTS });
-      if (c.flow.length > 12) c.flow.shift();
+      if (c.flow.length > FLOW_WINDOW_TRADES) c.flow.shift();
       if (!seen.has(e.mint)) {
         seen.add(e.mint);
         candidates.push(e.mint);
@@ -367,7 +424,7 @@ function decide(batch: any): Order[] {
   exitOrders(orders, slot);
 
   let fresh = 0;
-  const room = () => committedCount() < 5 && fresh < MAX_NEW_PER_BATCH;
+  const room = () => committedCount() < MAX_OPEN_POSITIONS && fresh < MAX_NEW_PER_BATCH;
   const freeCashSol = () =>
     (cashLamports - pendingBuyLamports()) / LAMPORTS - 0.001 * pending.size;
 
@@ -397,17 +454,15 @@ function decide(batch: any): Order[] {
   // needs, one tiny flip at a time, even when the equity floor stopped
   // the real tiers.
   const elapsed = slot - firstSlot;
-  const target =
-    elapsed < PACER_START_SLOT
-      ? 0
-      : Math.min(PACER_TARGET_CAP, Math.floor(elapsed / PACER_INTERVAL_SLOTS));
+  const target = pacerTarget(elapsed);
   let pacerOpen = false;
   for (const [mint, m] of meta) {
-    if (m.tier === 'pacer' && (held.has(mint) || [...pending.values()].some((p) => p.mint === mint && p.side === 'buy'))) {
+    if (m.tier === 'pacer' && (held.has(mint) || hasPendingBuy(mint))) {
       pacerOpen = true;
     }
   }
-  if (!pacerOpen && committedTrips < target && committedCount() < 5 && fresh < MAX_NEW_PER_BATCH) {
+  const pacerRoom = committedCount() < MAX_OPEN_POSITIONS && fresh < MAX_NEW_PER_BATCH;
+  if (!pacerOpen && committedTrips < target && pacerRoom) {
     for (const mint of candidates) {
       if (everBought.has(mint) || held.has(mint)) continue;
       const c = coins.get(mint);
@@ -418,7 +473,7 @@ function decide(batch: any): Order[] {
     }
   }
 
-  return orders.slice(0, 16);
+  return orders.slice(0, MAX_ORDERS_PER_BATCH);
 }
 
 async function main(): Promise<void> {
