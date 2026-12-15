@@ -16,14 +16,18 @@ no randomness — two executions produce byte-identical action logs.
   already ran at least 2.5x from their create price, pulled back 12–35%
   from a peak no more than 40 slots old, still at least 1.8x, with buy
   flow in control over the last 12 trades and the creator not sold.
-  Half the position banks at +10%; the remainder rides to a −6% stop, a
+  Half the position banks at +10%; the remainder rides to a −7% stop, a
   450-slot hard exit, a 60-slot stall exit, or an immediate exit if the
-  creator dumps.
+  creator dumps. (The stop was widened from −6% on 2026-12-15 after
+  grade-local measurement: dev net PnL +0.865 vs +0.587 SOL, 2×-fee
+  +0.727 vs +0.456, stress median unchanged.)
 - **Scout tier** (0.03 SOL): ≥1.8x runners dipping 12–40% with the same
   flow discipline, exiting at +5%/−6% or after 90 slots.
 - **Guardrail pacer** (0.011 SOL): tiny quick flips (+3%/−3%, 25-slot cap)
   that only fire when committed round trips fall behind the pace needed
   to clear the ≥20-coin / ≥0.01 SOL guardrail inside a 6-hour window.
+  The pace targets 30 committed trips over a full window (one per 1,500
+  slots), so the guardrail keeps margin even in a quiet final.
 
 One buy per coin ever, at most two new positions per batch, at most five
 open positions, and the core/scout tiers stop opening new risk if marked

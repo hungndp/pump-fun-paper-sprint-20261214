@@ -7,8 +7,10 @@
 // Strategy sketch:
 //  - Core: coins that already ran >=2.5x from create, pulled back 12-35%
 //    from a recent peak, still >=1.8x, with buy flow in control and the
-//    creator not sold. Half out at +10%, remainder rides to a -6% stop,
-//    a 450-slot hard exit, a 60-slot stall exit, or a creator dump.
+//    creator not sold. Half out at +10%, remainder rides to a -7% stop
+//    (widened from -6%: measured 2026-12-15, the tighter stop whipsawed
+//    out of pullback entries that then recovered), a 450-slot hard exit,
+//    a 60-slot stall exit, or a creator dump.
 //  - Scout: smaller stake on >=1.8x runners dipping 12-40%, +5%/-6%.
 //  - Pacer: tiny quick flips, only when committed round trips fall behind
 //    the pace needed to clear the >=20-coin guardrail inside a 6h final.
@@ -24,8 +26,10 @@ const PACER_STAKE_SOL = 0.011;
 const EQUITY_FLOOR_SOL = 9.5; // below this, only the pacer keeps trading
 const MAX_NEW_PER_BATCH = 2;
 const PACER_START_SLOT = 4000; // slots after the first batch
-const PACER_INTERVAL_SLOTS = 2000; // one committed trip per this many slots
-const PACER_TARGET_CAP = 24;
+const PACER_INTERVAL_SLOTS = 1500; // one committed trip per this many slots
+const PACER_TARGET_CAP = 30; // a 6h final (~54k slots) paces to 30 committed
+// trips, not 24: the >=20-coin guardrail keeps a real margin even if the
+// core/scout tiers find nothing (dev-neutral, measured 2026-12-15)
 
 // ---- harness / bookkeeping constants (values unchanged from first draft)
 const MAX_OPEN_POSITIONS = 5;
@@ -322,7 +326,7 @@ function exitOrders(orders: Order[], slot: number): void {
         continue;
       }
       const stalled = !m.tookProfit && heldSlots >= 60 && ratio < 1.02;
-      if (ratio <= 0.94 || heldSlots >= 450 || stalled || c.creatorSold) {
+      if (ratio <= 0.93 || heldSlots >= 450 || stalled || c.creatorSold) {
         m.exitSent = true;
         placeSell(orders, mint, pos.tokens, m.tier);
       }
